@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-ssr/
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Hyperledger Fabric local artifacts & credentials
+organizations/
+wallet/
+*.tar.gz
+*.block
+
+# Editor & OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
