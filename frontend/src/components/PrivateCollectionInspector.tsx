@@ -1,16 +1,18 @@
+import { useState } from 'react';
 import { useFactoring } from '../state/useFactoring';
 import type { CollectionName } from '../types/factoring';
 
 export function PrivateCollectionInspector() {
-  const { state, inspectPrivateInvoice, financeInvoice } = useFactoring();
+  const { state, inspectPrivateInvoice, financeInvoice, rejectInvoice, settleInvoice } =
+    useFactoring();
+  const [rejectReason, setRejectReason] = useState('Discount rate outside policy');
   const selectedHash = state.selectedHash;
   const details = state.privateInvoice;
   const err = state.privateAccessError;
 
-  const canFinance =
-    Boolean(details) &&
-    details?.status === 'SUBMITTED' &&
-    state.activeOrg === details.targetBankMSP;
+  const isTargetBank = Boolean(details) && state.activeOrg === details?.targetBankMSP;
+  const canFinance = isTargetBank && details?.status === 'SUBMITTED';
+  const canSettle = isTargetBank && details?.status === 'FINANCED';
 
   const switchCollection = (collection: CollectionName) => {
     if (selectedHash) {
@@ -113,22 +115,53 @@ export function PrivateCollectionInspector() {
           </dl>
 
           <div className="private-actions">
-            {details.status === 'FINANCED' ? (
-              <span className="muted-note">Already financed and locked against re-factoring.</span>
+            {details.status === 'SETTLED' ? (
+              <span className="muted-note">Invoice settled and closed.</span>
+            ) : details.status === 'REJECTED' ? (
+              <span className="muted-note">
+                Rejected ({details.rejectionReason ?? 'No reason'}). Supplier (Org1MSP) can
+                resubmit to another bank.
+              </span>
             ) : canFinance ? (
+              <div className="btn-group">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={state.loading.finance}
+                  onClick={() => void financeInvoice(details.invoiceHash)}
+                >
+                  {state.loading.finance
+                    ? 'Processing…'
+                    : `Approve & Finance (${state.activeOrg})`}
+                </button>
+                <input
+                  type="text"
+                  aria-label="Rejection reason"
+                  value={rejectReason}
+                  onChange={(e) => setRejectReason(e.target.value)}
+                  style={{ padding: '6px 8px', border: '1px solid var(--border-strong)' }}
+                />
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={state.loading.finance || !rejectReason.trim()}
+                  onClick={() => void rejectInvoice(details.invoiceHash, rejectReason)}
+                >
+                  Reject
+                </button>
+              </div>
+            ) : canSettle ? (
               <button
                 type="button"
                 className="btn-primary"
                 disabled={state.loading.finance}
-                onClick={() => void financeInvoice(details.invoiceHash)}
+                onClick={() => void settleInvoice(details.invoiceHash)}
               >
-                {state.loading.finance
-                  ? 'Financing…'
-                  : `Approve & Finance as ${state.activeOrg}`}
+                {state.loading.finance ? 'Settling…' : `Mark Settled (${state.activeOrg})`}
               </button>
             ) : (
               <span className="muted-note">
-                Switch identity to <strong>{details.targetBankMSP}</strong> to finance this
+                Switch identity to <strong>{details.targetBankMSP}</strong> to manage this
                 invoice.
               </span>
             )}

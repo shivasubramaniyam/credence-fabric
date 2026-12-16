@@ -4,7 +4,7 @@ export type BankMSP = 'Org2MSP' | 'Org3MSP';
 
 export type CollectionName = 'collectionSupplierBankA' | 'collectionSupplierBankB';
 
-export type InvoiceStatus = 'SUBMITTED' | 'FINANCED';
+export type InvoiceStatus = 'SUBMITTED' | 'FINANCED' | 'REJECTED' | 'SETTLED';
 
 export interface PublicInvoiceRecord {
   docType: 'publicInvoice';
@@ -12,6 +12,9 @@ export interface PublicInvoiceRecord {
   status: InvoiceStatus;
   submittedAt: string;
   financedAt?: string;
+  rejectedAt?: string;
+  rejectionReason?: string;
+  settledAt?: string;
 }
 
 export interface PrivateInvoiceDetails {
@@ -24,6 +27,8 @@ export interface PrivateInvoiceDetails {
   discountRate: number;
   targetBankMSP: BankMSP;
   status: InvoiceStatus;
+  rejectionReason?: string;
+  settledAt?: string;
 }
 
 export interface SubmitInvoiceInput {

@@ -94,8 +94,17 @@ export function mapFabricError(err: unknown): AppError {
     return new ForbiddenError(rawMessage);
   }
 
-  if (rawMessage.includes('already financed')) {
-    return new ConflictError('Invoice has already been financed.', 'ALREADY_FINANCED');
+  if (
+    rawMessage.includes('already financed') ||
+    rawMessage.includes('cannot be financed from status') ||
+    rawMessage.includes('cannot be rejected from status') ||
+    rawMessage.includes('must be FINANCED before settlement')
+  ) {
+    return new ConflictError(rawMessage, 'INVALID_INVOICE_STATE');
+  }
+
+  if (rawMessage.includes('Rejection reason is required')) {
+    return new ValidationError(rawMessage);
   }
 
   if (

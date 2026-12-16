@@ -20,6 +20,15 @@ export interface IFabricClient {
     orgMSP: OrgMSP,
     invoiceHash: string,
   ): Promise<FabricTransactionResult<{ invoiceHash: string; financedBy: OrgMSP }>>;
+  rejectInvoice(
+    orgMSP: OrgMSP,
+    invoiceHash: string,
+    reason: string,
+  ): Promise<FabricTransactionResult<{ invoiceHash: string; rejectedBy: OrgMSP; reason: string }>>;
+  settleInvoice(
+    orgMSP: OrgMSP,
+    invoiceHash: string,
+  ): Promise<FabricTransactionResult<{ invoiceHash: string; settledBy: OrgMSP }>>;
   getPrivateInvoice(
     orgMSP: OrgMSP,
     collection: CollectionName,

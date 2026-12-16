@@ -294,6 +294,84 @@ export function FactoringProvider({ children }: { children: ReactNode }) {
     [inspectPrivateInvoice, refreshAll, state.activeOrg, state.selectedCollection],
   );
 
+  const settleInvoice = useCallback(
+    async (invoiceHash: string): Promise<boolean> => {
+      dispatch({ type: 'SET_LOADING', key: 'finance', value: true });
+      dispatch({ type: 'SET_FEEDBACK', feedback: null });
+      try {
+        const res = await factoringApi.settleInvoice(state.activeOrg, invoiceHash);
+        dispatch({
+          type: 'SET_FEEDBACK',
+          feedback: {
+            kind: 'success',
+            title: 'INVOICE SETTLED',
+            detail: `Marked SETTLED by ${res.data.settledBy}.`,
+            requestId: res.meta?.requestId,
+            fabricTxId: res.meta?.fabricTxId,
+          },
+        });
+        await refreshAll();
+        await inspectPrivateInvoice(invoiceHash, state.selectedCollection);
+        return true;
+      } catch (err) {
+        const info = extractErrorInfo(err);
+        dispatch({
+          type: 'SET_FEEDBACK',
+          feedback: {
+            kind: 'error',
+            title: info.code,
+            detail: info.message,
+            requestId: info.requestId,
+          },
+        });
+        await refreshAll();
+        return false;
+      } finally {
+        dispatch({ type: 'SET_LOADING', key: 'finance', value: false });
+      }
+    },
+    [inspectPrivateInvoice, refreshAll, state.activeOrg, state.selectedCollection],
+  );
+
+  const rejectInvoice = useCallback(
+    async (invoiceHash: string, reason: string): Promise<boolean> => {
+      dispatch({ type: 'SET_LOADING', key: 'finance', value: true });
+      dispatch({ type: 'SET_FEEDBACK', feedback: null });
+      try {
+        const res = await factoringApi.rejectInvoice(state.activeOrg, invoiceHash, reason);
+        dispatch({
+          type: 'SET_FEEDBACK',
+          feedback: {
+            kind: 'success',
+            title: 'INVOICE REJECTED',
+            detail: `Rejected by ${res.data.rejectedBy} (${res.data.reason}). Supplier may resubmit.`,
+            requestId: res.meta?.requestId,
+            fabricTxId: res.meta?.fabricTxId,
+          },
+        });
+        await refreshAll();
+        await inspectPrivateInvoice(invoiceHash, state.selectedCollection);
+        return true;
+      } catch (err) {
+        const info = extractErrorInfo(err);
+        dispatch({
+          type: 'SET_FEEDBACK',
+          feedback: {
+            kind: 'error',
+            title: info.code,
+            detail: info.message,
+            requestId: info.requestId,
+          },
+        });
+        await refreshAll();
+        return false;
+      } finally {
+        dispatch({ type: 'SET_LOADING', key: 'finance', value: false });
+      }
+    },
+    [inspectPrivateInvoice, refreshAll, state.activeOrg, state.selectedCollection],
+  );
+
   useEffect(() => {
     void refreshAll();
   }, [refreshAll]);
@@ -309,6 +387,8 @@ export function FactoringProvider({ children }: { children: ReactNode }) {
         submitInvoice,
         inspectPrivateInvoice,
         financeInvoice,
+        rejectInvoice,
+        settleInvoice,
       }}
     >
       {children}

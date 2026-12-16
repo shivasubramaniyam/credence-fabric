@@ -51,6 +51,8 @@ export interface FactoringContextValue {
     orgOverride?: OrgMSP,
   ) => Promise<void>;
   financeInvoice: (invoiceHash: string) => Promise<boolean>;
+  rejectInvoice: (invoiceHash: string, reason: string) => Promise<boolean>;
+  settleInvoice: (invoiceHash: string) => Promise<boolean>;
 }
 
 export const FactoringContext = createContext<FactoringContextValue | null>(null);

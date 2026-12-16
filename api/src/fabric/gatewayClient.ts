@@ -98,6 +98,65 @@ export class GatewayFabricClient implements IFabricClient {
     }
   }
 
+  public async rejectInvoice(
+    orgMSP: OrgMSP,
+    invoiceHash: string,
+    reason: string,
+  ): Promise<FabricTransactionResult<{ invoiceHash: string; rejectedBy: OrgMSP; reason: string }>> {
+    try {
+      const { contract } = await this.getHandle(orgMSP);
+      const committed = await contract.submitAsync('RejectInvoice', {
+        arguments: [invoiceHash, reason],
+        endorsingOrganizations: ['Org1MSP', orgMSP],
+      });
+
+      const status = await committed.getStatus();
+      if (!status.successful) {
+        throw new FabricNetworkError(
+          `Transaction ${status.transactionId} failed to commit with status code ${status.code}`,
+          'FABRIC_COMMIT_FAILED',
+        );
+      }
+
+      return {
+        data: { invoiceHash, rejectedBy: orgMSP, reason },
+        fabricTxId: committed.getTransactionId(),
+        orgMSP,
+      };
+    } catch (err) {
+      throw mapFabricError(err);
+    }
+  }
+
+  public async settleInvoice(
+    orgMSP: OrgMSP,
+    invoiceHash: string,
+  ): Promise<FabricTransactionResult<{ invoiceHash: string; settledBy: OrgMSP }>> {
+    try {
+      const { contract } = await this.getHandle(orgMSP);
+      const committed = await contract.submitAsync('SettleInvoice', {
+        arguments: [invoiceHash],
+        endorsingOrganizations: ['Org1MSP', orgMSP],
+      });
+
+      const status = await committed.getStatus();
+      if (!status.successful) {
+        throw new FabricNetworkError(
+          `Transaction ${status.transactionId} failed to commit with status code ${status.code}`,
+          'FABRIC_COMMIT_FAILED',
+        );
+      }
+
+      return {
+        data: { invoiceHash, settledBy: orgMSP },
+        fabricTxId: committed.getTransactionId(),
+        orgMSP,
+      };
+    } catch (err) {
+      throw mapFabricError(err);
+    }
+  }
+
   public async getPrivateInvoice(
     orgMSP: OrgMSP,
     collection: CollectionName,

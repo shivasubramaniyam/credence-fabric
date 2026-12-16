@@ -67,6 +67,57 @@ export class FactoringService {
     return result;
   }
 
+  public async rejectInvoice(
+    orgMSP: OrgMSP,
+    invoiceHash: string,
+    rawBody: unknown,
+    txLogger: Logger,
+  ): Promise<FabricTransactionResult<{ invoiceHash: string; rejectedBy: OrgMSP; reason: string }>> {
+    const cleanHash = this.validateInvoiceHash(invoiceHash);
+    const body = (rawBody ?? {}) as Record<string, unknown>;
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+    if (!reason) {
+      throw new ValidationError('Rejection reason is required.');
+    }
+
+    const scoped = txLogger.child({
+      action: 'RejectInvoice',
+      invoiceHash: cleanHash,
+    });
+
+    scoped.info('Submitting RejectInvoice transaction to Fabric');
+    const startedAt = Date.now();
+    const result = await this.fabric.rejectInvoice(orgMSP, cleanHash, reason);
+
+    scoped.info('RejectInvoice committed', {
+      fabricTxId: result.fabricTxId,
+      durationMs: Date.now() - startedAt,
+    });
+    return result;
+  }
+
+  public async settleInvoice(
+    orgMSP: OrgMSP,
+    invoiceHash: string,
+    txLogger: Logger,
+  ): Promise<FabricTransactionResult<{ invoiceHash: string; settledBy: OrgMSP }>> {
+    const cleanHash = this.validateInvoiceHash(invoiceHash);
+    const scoped = txLogger.child({
+      action: 'SettleInvoice',
+      invoiceHash: cleanHash,
+    });
+
+    scoped.info('Submitting SettleInvoice transaction to Fabric');
+    const startedAt = Date.now();
+    const result = await this.fabric.settleInvoice(orgMSP, cleanHash);
+
+    scoped.info('SettleInvoice committed', {
+      fabricTxId: result.fabricTxId,
+      durationMs: Date.now() - startedAt,
+    });
+    return result;
+  }
+
   public async getPrivateInvoice(
     orgMSP: OrgMSP,
     collection: string,

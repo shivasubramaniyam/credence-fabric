@@ -99,6 +99,22 @@ export const factoringApi = {
     );
   },
 
+  rejectInvoice(orgMSP: OrgMSP, invoiceHash: string, reason: string) {
+    return requestJson<{ invoiceHash: string; rejectedBy: OrgMSP; reason: string }>(
+      `/api/invoices/${invoiceHash}/reject`,
+      orgMSP,
+      { method: 'POST', body: JSON.stringify({ reason }) },
+    );
+  },
+
+  settleInvoice(orgMSP: OrgMSP, invoiceHash: string) {
+    return requestJson<{ invoiceHash: string; settledBy: OrgMSP }>(
+      `/api/invoices/${invoiceHash}/settle`,
+      orgMSP,
+      { method: 'POST' },
+    );
+  },
+
   getTransactionLogs(orgMSP: OrgMSP, limit = 30) {
     return requestJson<TransactionLogEntry[]>(`/api/transactions?limit=${limit}`, orgMSP);
   },
