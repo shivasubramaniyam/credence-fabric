@@ -5,7 +5,7 @@ function formatTimestamp(iso?: string): string {
   if (!iso) return '—';
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleString();
+  return parsed.toLocaleTimeString();
 }
 
 export function PublicLedgerTable() {
@@ -19,9 +19,9 @@ export function PublicLedgerTable() {
     <section className="panel">
       <div className="panel-header">
         <div>
-          <h2 className="panel-title">Public Channel State (Double-Financing Guard)</h2>
+          <h2 className="panel-title">Public Channel State (Double-Financing & Syndication Guard)</h2>
           <p className="panel-note">
-            Visible to Org1MSP, Org2MSP, and Org3MSP. Only hashes and lifecycle status are public.
+            Visible to Org1MSP, Org2MSP, and Org3MSP. Commercial invoice terms remain private in PDCs.
           </p>
         </div>
         <span className="badge">{state.publicInvoices.length} RECORDS</span>
@@ -37,32 +37,40 @@ export function PublicLedgerTable() {
           <table className="data-table">
             <thead>
               <tr>
-                <th>Invoice Hash (SHA-256)</th>
+                <th>Invoice Hash</th>
+                <th>Mode</th>
                 <th>Status</th>
+                <th>Funded</th>
+                <th>Buyer Attest</th>
                 <th>Submitted</th>
-                <th>Financed</th>
                 <th>Inspect PDC</th>
               </tr>
             </thead>
             <tbody>
               {state.publicInvoices.map((item) => {
                 const isSelected = state.selectedHash === item.invoiceHash;
+                const isSolid =
+                  item.status === 'FINANCED' || item.status === 'SETTLED';
                 return (
                   <tr key={item.invoiceHash} className={isSelected ? 'is-selected' : ''}>
                     <td className="mono" title={item.invoiceHash}>
-                      {item.invoiceHash.slice(0, 14)}…{item.invoiceHash.slice(-8)}
+                      {item.invoiceHash.slice(0, 12)}…{item.invoiceHash.slice(-6)}
                     </td>
+                    <td className="mono">{item.mode ?? 'DIRECT'}</td>
                     <td>
-                      <span
-                        className={`status-pill ${
-                          item.status === 'FINANCED' ? 'is-solid' : 'is-outline'
-                        }`}
-                      >
+                      <span className={`status-pill ${isSolid ? 'is-solid' : 'is-outline'}`}>
                         {item.status}
                       </span>
                     </td>
+                    <td className="mono tabular">{item.fundedPercent ?? 0}%</td>
+                    <td className="mono">
+                      {item.buyerConfirmed
+                        ? 'VERIFIED'
+                        : item.requireBuyerConfirmation
+                          ? 'REQUIRED'
+                          : 'OPTIONAL'}
+                    </td>
                     <td className="tabular">{formatTimestamp(item.submittedAt)}</td>
-                    <td className="tabular">{formatTimestamp(item.financedAt)}</td>
                     <td>
                       <div className="btn-group">
                         <button

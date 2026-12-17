@@ -1,4 +1,5 @@
 import { HeaderBar } from './components/HeaderBar';
+import { PortfolioBar } from './components/PortfolioBar';
 import { PrivateCollectionInspector } from './components/PrivateCollectionInspector';
 import { PublicLedgerTable } from './components/PublicLedgerTable';
 import { SubmitInvoicePanel } from './components/SubmitInvoicePanel';
@@ -12,6 +13,7 @@ function DashboardShell() {
   return (
     <div className="app-shell">
       <HeaderBar />
+      <PortfolioBar />
 
       {state.feedback && (
         <div

@@ -1,11 +1,15 @@
 import { createContext, useContext } from 'react';
 import type {
   ApiHealth,
+  BankMSP,
   CollectionName,
   MonochromeTheme,
   OrgMSP,
+  PortfolioSummary,
+  PrivateBankQuote,
   PrivateInvoiceDetails,
   PublicInvoiceRecord,
+  SubmitBankQuotePayload,
   SubmitInvoicePayload,
   TransactionLogEntry,
 } from '../types/factoring';
@@ -23,11 +27,15 @@ export interface FactoringState {
   theme: MonochromeTheme;
   health: ApiHealth | null;
   apiReachable: boolean;
+  sseConnected: boolean;
+  lastChaincodeEvent: string | null;
+  portfolio: PortfolioSummary | null;
   publicInvoices: PublicInvoiceRecord[];
   selectedHash: string | null;
   selectedCollection: CollectionName;
   privateInvoice: PrivateInvoiceDetails | null;
   privateAccessError: { code: string; message: string; requestId?: string } | null;
+  quotes: Partial<Record<CollectionName, PrivateBankQuote | null>>;
   txLogs: TransactionLogEntry[];
   loading: {
     ledger: boolean;
@@ -45,12 +53,15 @@ export interface FactoringContextValue {
   clearFeedback: () => void;
   refreshAll: (orgOverride?: OrgMSP) => Promise<void>;
   submitInvoice: (payload: SubmitInvoicePayload) => Promise<boolean>;
+  confirmBuyerAttestation: (invoiceHash: string, attestationHash: string) => Promise<boolean>;
+  submitBankQuote: (invoiceHash: string, payload: SubmitBankQuotePayload) => Promise<boolean>;
+  acceptBankQuote: (invoiceHash: string, bankMSP: BankMSP) => Promise<boolean>;
   inspectPrivateInvoice: (
     invoiceHash: string,
     collection: CollectionName,
     orgOverride?: OrgMSP,
   ) => Promise<void>;
-  financeInvoice: (invoiceHash: string) => Promise<boolean>;
+  financeInvoice: (invoiceHash: string, sharePercent?: number) => Promise<boolean>;
   rejectInvoice: (invoiceHash: string, reason: string) => Promise<boolean>;
   settleInvoice: (invoiceHash: string) => Promise<boolean>;
 }

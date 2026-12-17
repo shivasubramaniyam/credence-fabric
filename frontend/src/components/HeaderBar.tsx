@@ -25,6 +25,11 @@ export function HeaderBar() {
               : state.apiReachable
                 ? 'Connecting…'
                 : 'API Offline'}
+            {' · '}
+            <span className="stream-pill">
+              {state.sseConnected ? 'LIVE STREAM' : 'STREAM OFFLINE'}
+            </span>
+            {state.lastChaincodeEvent ? ` · ${state.lastChaincodeEvent}` : ''}
           </p>
         </div>
       </div>
