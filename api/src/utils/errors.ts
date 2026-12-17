@@ -86,8 +86,22 @@ export function mapFabricError(err: unknown): AppError {
     );
   }
 
-  if (rawMessage.includes('Only Supplier (Org1MSP)')) {
-    return new ForbiddenError('Only Supplier (Org1MSP) is authorized to submit invoices.');
+  if (rawMessage.includes('OVER_FINANCING_BLOCKED')) {
+    return new ConflictError(rawMessage, 'OVER_FINANCING_BLOCKED');
+  }
+
+  if (rawMessage.includes('BUYER_CONFIRMATION_REQUIRED')) {
+    return new ConflictError(
+      'Buyer attestation confirmation is required before financing this invoice.',
+      'BUYER_CONFIRMATION_REQUIRED',
+    );
+  }
+
+  if (
+    rawMessage.includes('Only Supplier (Org1MSP)') ||
+    rawMessage.includes('locked to winning bank')
+  ) {
+    return new ForbiddenError(rawMessage);
   }
 
   if (rawMessage.includes('Unsupported bank MSP')) {
@@ -98,18 +112,26 @@ export function mapFabricError(err: unknown): AppError {
     rawMessage.includes('already financed') ||
     rawMessage.includes('cannot be financed from status') ||
     rawMessage.includes('cannot be rejected from status') ||
-    rawMessage.includes('must be FINANCED before settlement')
+    rawMessage.includes('must be FINANCED before settlement') ||
+    rawMessage.includes('Quotes can only be submitted') ||
+    rawMessage.includes('Cannot accept quote when')
   ) {
     return new ConflictError(rawMessage, 'INVALID_INVOICE_STATE');
   }
 
-  if (rawMessage.includes('Rejection reason is required')) {
+  if (
+    rawMessage.includes('Rejection reason is required') ||
+    rawMessage.includes('Attestation hash is required') ||
+    rawMessage.includes('Invalid quote terms') ||
+    rawMessage.includes('sharePercent must be')
+  ) {
     return new ValidationError(rawMessage);
   }
 
   if (
     rawMessage.includes('not found') ||
-    rawMessage.includes('No private data found')
+    rawMessage.includes('No private data found') ||
+    rawMessage.includes('No quote found')
   ) {
     return new NotFoundError(rawMessage);
   }

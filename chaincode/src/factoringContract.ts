@@ -5,18 +5,29 @@ import {
   Returns,
   Transaction,
 } from "fabric-contract-api";
+import { KeyEndorsementPolicy } from "fabric-shim";
 import * as crypto from "crypto";
-import { PrivateInvoiceDetails, PublicInvoiceRecord } from "./invoice";
+import {
+  BankMSP,
+  PrivateBankQuote,
+  PrivateInvoiceDetails,
+  PublicInvoiceRecord,
+  SubmissionMode,
+} from "./invoice";
 
 @Info({
   title: "FactoringContract",
-  description: "Multi-Bank Invoice Factoring with PDC",
+  description: "Multi-Bank Invoice Factoring with PDC, Blind RFQ & Syndication",
 })
 export class FactoringContract extends Contract {
   private getCollectionForBank(bankMSP: string): string {
     if (bankMSP === "Org2MSP") return "collectionSupplierBankA";
     if (bankMSP === "Org3MSP") return "collectionSupplierBankB";
     throw new Error(`Unsupported bank MSP: ${bankMSP}`);
+  }
+
+  private quoteKey(invoiceHash: string): string {
+    return `quote_${invoiceHash}`;
   }
 
   private computeHash(
@@ -43,11 +54,24 @@ export class FactoringContract extends Contract {
     return new Date(seconds * 1000).toISOString();
   }
 
+  private async applyStateEndorsement(
+    ctx: Context,
+    key: string,
+    orgs: string[],
+  ): Promise<void> {
+    if (typeof ctx.stub.setStateValidationParameter !== "function") {
+      return;
+    }
+    const ep = new KeyEndorsementPolicy();
+    ep.addOrgs("MEMBER", ...orgs);
+    await ctx.stub.setStateValidationParameter(key, ep.getPolicy());
+  }
+
   private async loadBankInvoice(
     ctx: Context,
     invoiceHash: string,
   ): Promise<{
-    callerMSP: string;
+    callerMSP: BankMSP;
     collection: string;
     privateRecord: PrivateInvoiceDetails;
     publicRecord: PublicInvoiceRecord;
@@ -66,7 +90,7 @@ export class FactoringContract extends Contract {
     }
 
     return {
-      callerMSP,
+      callerMSP: callerMSP as BankMSP,
       collection,
       privateRecord: JSON.parse(
         Buffer.from(privateBytes).toString("utf8"),
@@ -77,14 +101,13 @@ export class FactoringContract extends Contract {
     };
   }
 
-  // 1. Supplier submits an invoice privately to Bank A or Bank B
+  // 1. Supplier submits an invoice directly to one bank OR opens blind RFQ to both banks
   @Transaction()
   public async SubmitInvoice(ctx: Context): Promise<string> {
     if (ctx.clientIdentity.getMSPID() !== "Org1MSP") {
       throw new Error("Only Supplier (Org1MSP) can submit invoices");
     }
 
-    // Read sensitive payload from transient map so it never enters public block args
     const transientMap = ctx.stub.getTransient();
     const rawBytes = transientMap.get("invoice_data");
     if (!rawBytes || rawBytes.length === 0) {
@@ -93,13 +116,19 @@ export class FactoringContract extends Contract {
 
     const input = JSON.parse(Buffer.from(rawBytes).toString("utf8"));
     const amount = Number(input.amount);
-    const discountRate = Number(input.discountRate);
+    const discountRate = Number(input.discountRate ?? 0);
+    const mode: SubmissionMode = input.mode === "RFQ" ? "RFQ" : "DIRECT";
+    const requireBuyerConfirmation = Boolean(input.requireBuyerConfirmation);
+    const buyerAttestationHash =
+      typeof input.buyerAttestationHash === "string" &&
+      input.buyerAttestationHash.trim().length > 0
+        ? input.buyerAttestationHash.trim()
+        : undefined;
 
     if (
       !input.invoiceNumber ||
       !input.supplierName ||
       !input.buyerName ||
-      !input.targetBankMSP ||
       !Number.isFinite(amount) ||
       amount <= 0 ||
       !Number.isFinite(discountRate) ||
@@ -107,8 +136,12 @@ export class FactoringContract extends Contract {
       discountRate > 100
     ) {
       throw new Error(
-        "Invalid invoice_data: invoiceNumber, supplierName, buyerName, amount (> 0), discountRate (0-100), and targetBankMSP are required",
+        "Invalid invoice_data: invoiceNumber, supplierName, buyerName, amount (> 0), and discountRate (0-100) are required",
       );
+    }
+
+    if (mode === "DIRECT" && !input.targetBankMSP) {
+      throw new Error("targetBankMSP is required for DIRECT invoice submission");
     }
 
     const invoiceHash = this.computeHash(
@@ -132,14 +165,22 @@ export class FactoringContract extends Contract {
       }
     }
 
-    const collection = this.getCollectionForBank(input.targetBankMSP);
     const txTimestamp = this.getTxIsoTimestamp(ctx);
+    const initialStatus = mode === "RFQ" ? "OPEN" : "SUBMITTED";
 
     const publicRecord: PublicInvoiceRecord = {
       docType: "publicInvoice",
       invoiceHash,
-      status: "SUBMITTED",
+      mode,
+      status: initialStatus,
       submittedAt: txTimestamp,
+      fundedPercent: 0,
+      allocations: [],
+      requireBuyerConfirmation,
+      buyerConfirmed: Boolean(buyerAttestationHash),
+      ...(buyerAttestationHash
+        ? { buyerAttestationHash, buyerConfirmedAt: txTimestamp }
+        : {}),
     };
 
     const privateRecord: PrivateInvoiceDetails = {
@@ -150,46 +191,338 @@ export class FactoringContract extends Contract {
       buyerName: String(input.buyerName).trim(),
       amount,
       discountRate,
-      targetBankMSP: input.targetBankMSP,
-      status: "SUBMITTED",
+      targetBankMSP: mode === "RFQ" ? "OPEN" : input.targetBankMSP,
+      mode,
+      status: initialStatus,
+      fundedPercent: 0,
     };
 
     await ctx.stub.putState(
       invoiceHash,
       Buffer.from(JSON.stringify(publicRecord)),
     );
+
+    if (mode === "RFQ") {
+      await ctx.stub.putPrivateData(
+        "collectionSupplierBankA",
+        invoiceHash,
+        Buffer.from(JSON.stringify(privateRecord)),
+      );
+      await ctx.stub.putPrivateData(
+        "collectionSupplierBankB",
+        invoiceHash,
+        Buffer.from(JSON.stringify(privateRecord)),
+      );
+      ctx.stub.setEvent(
+        "InvoiceRFQOpened",
+        Buffer.from(JSON.stringify({ invoiceHash, mode: "RFQ" })),
+      );
+    } else {
+      const collection = this.getCollectionForBank(input.targetBankMSP);
+      await ctx.stub.putPrivateData(
+        collection,
+        invoiceHash,
+        Buffer.from(JSON.stringify(privateRecord)),
+      );
+      // Enforce State-Based Endorsement for this specific invoice key
+      await this.applyStateEndorsement(ctx, invoiceHash, [
+        "Org1MSP",
+        input.targetBankMSP,
+      ]);
+      ctx.stub.setEvent(
+        "InvoiceSubmitted",
+        Buffer.from(
+          JSON.stringify({ invoiceHash, targetBankMSP: input.targetBankMSP }),
+        ),
+      );
+    }
+
+    return invoiceHash;
+  }
+
+  // 2. Record buyer confirmation / anti-fraud attestation on-chain
+  @Transaction()
+  public async ConfirmBuyerAttestation(
+    ctx: Context,
+    invoiceHash: string,
+    attestationHash: string,
+  ): Promise<void> {
+    const cleanAttestation = (attestationHash ?? "").trim();
+    if (!cleanAttestation) {
+      throw new Error("Attestation hash is required");
+    }
+
+    const publicBytes = await ctx.stub.getState(invoiceHash);
+    if (!publicBytes || publicBytes.length === 0) {
+      throw new Error(`Public record for invoice ${invoiceHash} not found`);
+    }
+
+    const publicRecord = JSON.parse(
+      Buffer.from(publicBytes).toString("utf8"),
+    ) as PublicInvoiceRecord;
+
+    const txTimestamp = this.getTxIsoTimestamp(ctx);
+    publicRecord.buyerConfirmed = true;
+    publicRecord.buyerAttestationHash = cleanAttestation;
+    publicRecord.buyerConfirmedAt = txTimestamp;
+
+    await ctx.stub.putState(
+      invoiceHash,
+      Buffer.from(JSON.stringify(publicRecord)),
+    );
+
+    ctx.stub.setEvent(
+      "BuyerConfirmed",
+      Buffer.from(
+        JSON.stringify({
+          invoiceHash,
+          buyerAttestationHash: cleanAttestation,
+        }),
+      ),
+    );
+  }
+
+  // 3. Bank A or Bank B submits a private blind RFQ quote into its own PDC
+  @Transaction()
+  public async SubmitBankQuote(
+    ctx: Context,
+    invoiceHash: string,
+    discountRateStr: string,
+    advanceRateStr: string,
+    sharePercentStr: string = "100",
+    notes: string = "",
+  ): Promise<void> {
+    const callerMSP = ctx.clientIdentity.getMSPID();
+    const collection = this.getCollectionForBank(callerMSP);
+
+    const discountRate = Number(discountRateStr);
+    const advanceRate = Number(advanceRateStr);
+    const offeredSharePercent = Number(sharePercentStr);
+
+    if (
+      !Number.isFinite(discountRate) ||
+      discountRate < 0 ||
+      discountRate > 100 ||
+      !Number.isFinite(advanceRate) ||
+      advanceRate <= 0 ||
+      advanceRate > 100 ||
+      !Number.isFinite(offeredSharePercent) ||
+      offeredSharePercent <= 0 ||
+      offeredSharePercent > 100
+    ) {
+      throw new Error(
+        "Invalid quote terms: discountRate (0-100), advanceRate (1-100), and sharePercent (1-100) required",
+      );
+    }
+
+    const privateBytes = await ctx.stub.getPrivateData(collection, invoiceHash);
+    if (!privateBytes || privateBytes.length === 0) {
+      throw new Error(`Invoice ${invoiceHash} not found in ${collection}`);
+    }
+
+    const publicBytes = await ctx.stub.getState(invoiceHash);
+    if (!publicBytes || publicBytes.length === 0) {
+      throw new Error(`Public record for invoice ${invoiceHash} not found`);
+    }
+    const publicRecord = JSON.parse(
+      Buffer.from(publicBytes).toString("utf8"),
+    ) as PublicInvoiceRecord;
+
+    if (publicRecord.status !== "OPEN" && publicRecord.status !== "PARTIAL") {
+      throw new Error(
+        `Quotes can only be submitted for OPEN or PARTIAL invoices (current: ${publicRecord.status})`,
+      );
+    }
+
+    const quote: PrivateBankQuote = {
+      docType: "bankQuote",
+      invoiceHash,
+      bankMSP: callerMSP as BankMSP,
+      discountRate,
+      advanceRate,
+      offeredSharePercent,
+      ...(notes.trim() ? { notes: notes.trim() } : {}),
+      quotedAt: this.getTxIsoTimestamp(ctx),
+      status: "PENDING",
+    };
+
+    await ctx.stub.putPrivateData(
+      collection,
+      this.quoteKey(invoiceHash),
+      Buffer.from(JSON.stringify(quote)),
+    );
+
+    // Emit only non-sensitive metadata publicly
+    ctx.stub.setEvent(
+      "BankQuoteSubmitted",
+      Buffer.from(JSON.stringify({ invoiceHash, bankMSP: callerMSP })),
+    );
+  }
+
+  // 4. Read a private bank quote (memberOnlyRead isolates Bank A vs Bank B)
+  @Transaction(false)
+  @Returns("string")
+  public async GetBankQuote(
+    ctx: Context,
+    collection: string,
+    invoiceHash: string,
+  ): Promise<string> {
+    const data = await ctx.stub.getPrivateData(
+      collection,
+      this.quoteKey(invoiceHash),
+    );
+    if (!data || data.length === 0) {
+      throw new Error(
+        `No quote found for ${invoiceHash} in ${collection}`,
+      );
+    }
+    return Buffer.from(data).toString("utf8");
+  }
+
+  // 5. Supplier accepts a winning bank quote and locks the invoice to that bank
+  @Transaction()
+  public async AcceptBankQuote(
+    ctx: Context,
+    invoiceHash: string,
+    bankMSP: string,
+  ): Promise<void> {
+    if (ctx.clientIdentity.getMSPID() !== "Org1MSP") {
+      throw new Error("Only Supplier (Org1MSP) can accept bank quotes");
+    }
+
+    const collection = this.getCollectionForBank(bankMSP);
+    const quoteBytes = await ctx.stub.getPrivateData(
+      collection,
+      this.quoteKey(invoiceHash),
+    );
+    if (!quoteBytes || quoteBytes.length === 0) {
+      throw new Error(`No quote found from ${bankMSP} for ${invoiceHash}`);
+    }
+
+    const quote = JSON.parse(
+      Buffer.from(quoteBytes).toString("utf8"),
+    ) as PrivateBankQuote;
+
+    const privateBytes = await ctx.stub.getPrivateData(collection, invoiceHash);
+    if (!privateBytes || privateBytes.length === 0) {
+      throw new Error(`Invoice ${invoiceHash} not found in ${collection}`);
+    }
+    const privateRecord = JSON.parse(
+      Buffer.from(privateBytes).toString("utf8"),
+    ) as PrivateInvoiceDetails;
+
+    const publicBytes = await ctx.stub.getState(invoiceHash);
+    if (!publicBytes || publicBytes.length === 0) {
+      throw new Error(`Public record for invoice ${invoiceHash} not found`);
+    }
+    const publicRecord = JSON.parse(
+      Buffer.from(publicBytes).toString("utf8"),
+    ) as PublicInvoiceRecord;
+
+    if (publicRecord.status !== "OPEN") {
+      throw new Error(
+        `Cannot accept quote when invoice status is ${publicRecord.status}`,
+      );
+    }
+
+    quote.status = "ACCEPTED";
+    privateRecord.discountRate = quote.discountRate;
+    privateRecord.targetBankMSP = bankMSP as BankMSP;
+    privateRecord.status = "SUBMITTED";
+
+    publicRecord.status = "SUBMITTED";
+    publicRecord.winningBankMSP = bankMSP as BankMSP;
+
+    await ctx.stub.putPrivateData(
+      collection,
+      this.quoteKey(invoiceHash),
+      Buffer.from(JSON.stringify(quote)),
+    );
     await ctx.stub.putPrivateData(
       collection,
       invoiceHash,
       Buffer.from(JSON.stringify(privateRecord)),
     );
+    await ctx.stub.putState(
+      invoiceHash,
+      Buffer.from(JSON.stringify(publicRecord)),
+    );
+
+    await this.applyStateEndorsement(ctx, invoiceHash, ["Org1MSP", bankMSP]);
 
     ctx.stub.setEvent(
-      "InvoiceSubmitted",
-      Buffer.from(JSON.stringify({ invoiceHash })),
+      "BankQuoteAccepted",
+      Buffer.from(JSON.stringify({ invoiceHash, winningBankMSP: bankMSP })),
     );
-    return invoiceHash;
   }
 
-  // 2. Bank A or Bank B approves and finances an invoice in its own collection
+  // 6. Bank A or Bank B finances all (100%) or a syndicated share (<100%) of an invoice
   @Transaction()
   public async FinanceInvoice(
     ctx: Context,
     invoiceHash: string,
+    sharePercentStr: string = "100",
   ): Promise<void> {
+    const sharePercent = Number(sharePercentStr);
+    if (
+      !Number.isFinite(sharePercent) ||
+      sharePercent <= 0 ||
+      sharePercent > 100
+    ) {
+      throw new Error("sharePercent must be between 1 and 100");
+    }
+
     const { callerMSP, collection, privateRecord, publicRecord } =
       await this.loadBankInvoice(ctx, invoiceHash);
 
-    if (privateRecord.status !== "SUBMITTED") {
+    if (publicRecord.requireBuyerConfirmation && !publicRecord.buyerConfirmed) {
       throw new Error(
-        `Invoice ${invoiceHash} cannot be financed from status ${privateRecord.status}`,
+        `BUYER_CONFIRMATION_REQUIRED: Invoice ${invoiceHash} requires buyer attestation before financing`,
+      );
+    }
+
+    if (
+      publicRecord.status !== "SUBMITTED" &&
+      publicRecord.status !== "OPEN" &&
+      publicRecord.status !== "PARTIAL"
+    ) {
+      throw new Error(
+        `Invoice ${invoiceHash} cannot be financed from status ${publicRecord.status}`,
+      );
+    }
+
+    if (
+      publicRecord.winningBankMSP &&
+      publicRecord.winningBankMSP !== callerMSP
+    ) {
+      throw new Error(
+        `Invoice ${invoiceHash} is locked to winning bank ${publicRecord.winningBankMSP}`,
+      );
+    }
+
+    const currentFunded = publicRecord.fundedPercent ?? 0;
+    const nextFunded = currentFunded + sharePercent;
+    if (nextFunded > 100) {
+      throw new Error(
+        `OVER_FINANCING_BLOCKED: Requested ${sharePercent}% exceeds remaining ${100 - currentFunded}%`,
       );
     }
 
     const txTimestamp = this.getTxIsoTimestamp(ctx);
-    privateRecord.status = "FINANCED";
-    publicRecord.status = "FINANCED";
-    publicRecord.financedAt = txTimestamp;
+    const nextStatus = nextFunded === 100 ? "FINANCED" : "PARTIAL";
+
+    publicRecord.fundedPercent = nextFunded;
+    publicRecord.allocations = [
+      ...(publicRecord.allocations ?? []),
+      { bankMSP: callerMSP, sharePercent, financedAt: txTimestamp },
+    ];
+    publicRecord.status = nextStatus;
+    if (nextStatus === "FINANCED") {
+      publicRecord.financedAt = txTimestamp;
+    }
+
+    privateRecord.fundedPercent = nextFunded;
+    privateRecord.status = nextStatus;
 
     await ctx.stub.putPrivateData(
       collection,
@@ -203,11 +536,19 @@ export class FactoringContract extends Contract {
 
     ctx.stub.setEvent(
       "InvoiceFinanced",
-      Buffer.from(JSON.stringify({ invoiceHash, bank: callerMSP })),
+      Buffer.from(
+        JSON.stringify({
+          invoiceHash,
+          bank: callerMSP,
+          sharePercent,
+          fundedPercent: nextFunded,
+          status: nextStatus,
+        }),
+      ),
     );
   }
 
-  // 3. Bank A or Bank B rejects a submitted invoice, freeing it for re-submission
+  // 7. Bank A or Bank B rejects a submitted invoice, freeing it for re-submission
   @Transaction()
   public async RejectInvoice(
     ctx: Context,
@@ -222,7 +563,10 @@ export class FactoringContract extends Contract {
     const { callerMSP, collection, privateRecord, publicRecord } =
       await this.loadBankInvoice(ctx, invoiceHash);
 
-    if (privateRecord.status !== "SUBMITTED") {
+    if (
+      privateRecord.status !== "SUBMITTED" &&
+      privateRecord.status !== "OPEN"
+    ) {
       throw new Error(
         `Invoice ${invoiceHash} cannot be rejected from status ${privateRecord.status}`,
       );
@@ -253,7 +597,7 @@ export class FactoringContract extends Contract {
     );
   }
 
-  // 4. Financing bank marks a financed invoice as settled after buyer repayment
+  // 8. Financing bank marks a financed invoice as settled after buyer repayment
   @Transaction()
   public async SettleInvoice(
     ctx: Context,
@@ -262,9 +606,9 @@ export class FactoringContract extends Contract {
     const { callerMSP, collection, privateRecord, publicRecord } =
       await this.loadBankInvoice(ctx, invoiceHash);
 
-    if (privateRecord.status !== "FINANCED") {
+    if (publicRecord.status !== "FINANCED") {
       throw new Error(
-        `Invoice ${invoiceHash} must be FINANCED before settlement (current: ${privateRecord.status})`,
+        `Invoice ${invoiceHash} must be FINANCED before settlement (current: ${publicRecord.status})`,
       );
     }
 
@@ -290,7 +634,7 @@ export class FactoringContract extends Contract {
     );
   }
 
-  // 5. Read private invoice details (Fabric automatically blocks unauthorized orgs via memberOnlyRead)
+  // 9. Read private invoice details (Fabric automatically blocks unauthorized orgs via memberOnlyRead)
   @Transaction(false)
   @Returns("string")
   public async GetPrivateInvoice(
@@ -307,7 +651,7 @@ export class FactoringContract extends Contract {
     return Buffer.from(data).toString("utf8");
   }
 
-  // 6. Verify private data hash without requiring memberOnlyRead access
+  // 10. Verify private data hash without requiring memberOnlyRead access
   @Transaction(false)
   @Returns("string")
   public async VerifyPrivateDataHash(
@@ -324,7 +668,7 @@ export class FactoringContract extends Contract {
     return Buffer.from(hashBytes).toString("hex");
   }
 
-  // 7. CouchDB rich query: return all public invoice hashes and statuses
+  // 11. CouchDB rich query: return all public invoice hashes and statuses
   @Transaction(false)
   @Returns("string")
   public async GetAllPublicHashes(ctx: Context): Promise<string> {
@@ -343,7 +687,7 @@ export class FactoringContract extends Contract {
     return JSON.stringify(results);
   }
 
-  // 8. Paginated CouchDB rich query for large public ledgers
+  // 12. Paginated CouchDB rich query for large public ledgers
   @Transaction(false)
   @Returns("string")
   public async GetPublicHashesPaginated(

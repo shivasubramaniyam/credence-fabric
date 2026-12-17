@@ -5,6 +5,37 @@ import { logger } from '../utils/logger';
 export function createInvoiceRouter(service: FactoringService): Router {
   const router = Router();
 
+  router.get('/events', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    res.write(`event: connected\ndata: ${JSON.stringify({ requestId: req.requestId })}\n\n`);
+
+    const unsubscribe = service.subscribeToEvents((evt) => {
+      res.write(`event: chaincode\ndata: ${JSON.stringify(evt)}\n\n`);
+    });
+
+    const heartbeat = setInterval(() => {
+      res.write(`: heartbeat ${Date.now()}\n\n`);
+    }, 20_000);
+
+    req.on('close', () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    });
+  });
+
+  router.get('/portfolio', async (req: Request, res: Response) => {
+    const summary = await service.getPortfolioSummary(req.orgMSP, req.txLogger);
+    res.json({
+      success: true,
+      meta: { requestId: req.requestId, orgMSP: req.orgMSP },
+      data: summary,
+    });
+  });
+
   router.get('/invoices/public', async (req: Request, res: Response) => {
     const result = await service.getAllPublicHashes(req.orgMSP, req.txLogger);
     res.json({
@@ -41,6 +72,29 @@ export function createInvoiceRouter(service: FactoringService): Router {
     },
   );
 
+  router.get(
+    '/invoices/quotes/:collection/:invoiceHash',
+    async (req: Request, res: Response) => {
+      const collection = String(req.params.collection ?? '');
+      const invoiceHash = String(req.params.invoiceHash ?? '');
+      const result = await service.getBankQuote(
+        req.orgMSP,
+        collection,
+        invoiceHash,
+        req.txLogger,
+      );
+      res.json({
+        success: true,
+        meta: {
+          requestId: req.requestId,
+          orgMSP: result.orgMSP,
+          fabricTxId: result.fabricTxId,
+        },
+        data: result.data,
+      });
+    },
+  );
+
   router.post('/invoices', async (req: Request, res: Response) => {
     const result = await service.submitInvoice(req.orgMSP, req.body, req.txLogger);
     res.status(201).json({
@@ -54,9 +108,71 @@ export function createInvoiceRouter(service: FactoringService): Router {
     });
   });
 
+  router.post('/invoices/:invoiceHash/attest', async (req: Request, res: Response) => {
+    const invoiceHash = String(req.params.invoiceHash ?? '');
+    const result = await service.confirmBuyerAttestation(
+      req.orgMSP,
+      invoiceHash,
+      req.body,
+      req.txLogger,
+    );
+    res.json({
+      success: true,
+      meta: {
+        requestId: req.requestId,
+        orgMSP: result.orgMSP,
+        fabricTxId: result.fabricTxId,
+      },
+      data: result.data,
+    });
+  });
+
+  router.post('/invoices/:invoiceHash/quotes', async (req: Request, res: Response) => {
+    const invoiceHash = String(req.params.invoiceHash ?? '');
+    const result = await service.submitBankQuote(
+      req.orgMSP,
+      invoiceHash,
+      req.body,
+      req.txLogger,
+    );
+    res.status(201).json({
+      success: true,
+      meta: {
+        requestId: req.requestId,
+        orgMSP: result.orgMSP,
+        fabricTxId: result.fabricTxId,
+      },
+      data: result.data,
+    });
+  });
+
+  router.post('/invoices/:invoiceHash/quotes/accept', async (req: Request, res: Response) => {
+    const invoiceHash = String(req.params.invoiceHash ?? '');
+    const result = await service.acceptBankQuote(
+      req.orgMSP,
+      invoiceHash,
+      req.body,
+      req.txLogger,
+    );
+    res.json({
+      success: true,
+      meta: {
+        requestId: req.requestId,
+        orgMSP: result.orgMSP,
+        fabricTxId: result.fabricTxId,
+      },
+      data: result.data,
+    });
+  });
+
   router.post('/invoices/:invoiceHash/finance', async (req: Request, res: Response) => {
     const invoiceHash = String(req.params.invoiceHash ?? '');
-    const result = await service.financeInvoice(req.orgMSP, invoiceHash, req.txLogger);
+    const result = await service.financeInvoice(
+      req.orgMSP,
+      invoiceHash,
+      req.body,
+      req.txLogger,
+    );
     res.json({
       success: true,
       meta: {

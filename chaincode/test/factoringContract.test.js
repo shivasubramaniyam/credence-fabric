@@ -3,7 +3,13 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { FactoringContract } = require("../dist/factoringContract");
 
-function createMockContext({ mspId = "Org1MSP", transient = {}, state, privateData } = {}) {
+function createMockContext({
+  mspId = "Org1MSP",
+  transient = {},
+  state,
+  privateData,
+  endorsementPolicies,
+} = {}) {
   const publicMap = state ?? new Map();
   const pdcMap =
     privateData ??
@@ -11,6 +17,7 @@ function createMockContext({ mspId = "Org1MSP", transient = {}, state, privateDa
       ["collectionSupplierBankA", new Map()],
       ["collectionSupplierBankB", new Map()],
     ]);
+  const sbeMap = endorsementPolicies ?? new Map();
   const events = [];
 
   const transientMap = new Map(
@@ -27,6 +34,9 @@ function createMockContext({ mspId = "Org1MSP", transient = {}, state, privateDa
       getState: async (key) => publicMap.get(key) ?? Buffer.alloc(0),
       putState: async (key, value) => {
         publicMap.set(key, Buffer.from(value));
+      },
+      setStateValidationParameter: async (key, policy) => {
+        sbeMap.set(key, Buffer.from(policy));
       },
       getPrivateData: async (collection, key) => {
         const col = pdcMap.get(collection);
@@ -84,13 +94,14 @@ function createMockContext({ mspId = "Org1MSP", transient = {}, state, privateDa
     },
   };
 
-  return { ctx, publicMap, pdcMap, events };
+  return { ctx, publicMap, pdcMap, sbeMap, events };
 }
 
 describe("FactoringContract", () => {
   let contract;
   let publicMap;
   let pdcMap;
+  let sbeMap;
 
   const baseInvoice = {
     invoiceNumber: "INV-2026-001",
@@ -108,20 +119,23 @@ describe("FactoringContract", () => {
       ["collectionSupplierBankA", new Map()],
       ["collectionSupplierBankB", new Map()],
     ]);
+    sbeMap = new Map();
   });
 
-  it("submits an invoice as Org1MSP and emits InvoiceSubmitted", async () => {
+  it("submits DIRECT invoice as Org1MSP, sets SBE, and emits InvoiceSubmitted", async () => {
     const { ctx, events } = createMockContext({
       mspId: "Org1MSP",
       transient: { invoice_data: baseInvoice },
       state: publicMap,
       privateData: pdcMap,
+      endorsementPolicies: sbeMap,
     });
 
     const hash = await contract.SubmitInvoice(ctx);
     assert.match(hash, /^[a-f0-9]{64}$/);
     assert.equal(publicMap.has(hash), true);
     assert.equal(pdcMap.get("collectionSupplierBankA").has(hash), true);
+    assert.equal(sbeMap.has(hash), true);
     assert.equal(events[0].name, "InvoiceSubmitted");
   });
 
@@ -173,37 +187,119 @@ describe("FactoringContract", () => {
     assert.notEqual(hash1, hash2);
   });
 
-  it("allows target bank to finance and settle, and blocks wrong bank", async () => {
+  it("supports blind RFQ bidding and winner selection", async () => {
+    const { ctx: rfqCtx, events: rfqEvents } = createMockContext({
+      mspId: "Org1MSP",
+      transient: { invoice_data: { ...baseInvoice, mode: "RFQ" } },
+      state: publicMap,
+      privateData: pdcMap,
+      endorsementPolicies: sbeMap,
+    });
+    const hash = await contract.SubmitInvoice(rfqCtx);
+    assert.equal(rfqEvents[0].name, "InvoiceRFQOpened");
+    assert.equal(pdcMap.get("collectionSupplierBankA").has(hash), true);
+    assert.equal(pdcMap.get("collectionSupplierBankB").has(hash), true);
+
+    const { ctx: bankACtx } = createMockContext({
+      mspId: "Org2MSP",
+      state: publicMap,
+      privateData: pdcMap,
+    });
+    await contract.SubmitBankQuote(bankACtx, hash, "2.2", "85", "100", "Fast payout");
+
+    const { ctx: bankBCtx } = createMockContext({
+      mspId: "Org3MSP",
+      state: publicMap,
+      privateData: pdcMap,
+    });
+    await contract.SubmitBankQuote(bankBCtx, hash, "1.8", "90", "100", "Best rate");
+
+    const quoteB = JSON.parse(
+      await contract.GetBankQuote(bankBCtx, "collectionSupplierBankB", hash),
+    );
+    assert.equal(quoteB.discountRate, 1.8);
+
+    const { ctx: acceptCtx } = createMockContext({
+      mspId: "Org1MSP",
+      state: publicMap,
+      privateData: pdcMap,
+      endorsementPolicies: sbeMap,
+    });
+    await contract.AcceptBankQuote(acceptCtx, hash, "Org3MSP");
+
+    const pub = JSON.parse(publicMap.get(hash).toString("utf8"));
+    assert.equal(pub.winningBankMSP, "Org3MSP");
+    assert.equal(pub.status, "SUBMITTED");
+
+    await assert.rejects(() => contract.FinanceInvoice(bankACtx, hash, "100"), /locked to winning bank/);
+    await contract.FinanceInvoice(bankBCtx, hash, "100");
+  });
+
+  it("supports syndicated partial financing and blocks over-financing", async () => {
+    const { ctx: rfqCtx } = createMockContext({
+      mspId: "Org1MSP",
+      transient: { invoice_data: { ...baseInvoice, mode: "RFQ" } },
+      state: publicMap,
+      privateData: pdcMap,
+    });
+    const hash = await contract.SubmitInvoice(rfqCtx);
+
+    const { ctx: bankACtx } = createMockContext({
+      mspId: "Org2MSP",
+      state: publicMap,
+      privateData: pdcMap,
+    });
+    await contract.FinanceInvoice(bankACtx, hash, "60");
+    let pub = JSON.parse(publicMap.get(hash).toString("utf8"));
+    assert.equal(pub.status, "PARTIAL");
+    assert.equal(pub.fundedPercent, 60);
+
+    const { ctx: bankBCtx } = createMockContext({
+      mspId: "Org3MSP",
+      state: publicMap,
+      privateData: pdcMap,
+    });
+    await assert.rejects(
+      () => contract.FinanceInvoice(bankBCtx, hash, "50"),
+      /OVER_FINANCING_BLOCKED/,
+    );
+
+    await contract.FinanceInvoice(bankBCtx, hash, "40");
+    pub = JSON.parse(publicMap.get(hash).toString("utf8"));
+    assert.equal(pub.status, "FINANCED");
+    assert.equal(pub.fundedPercent, 100);
+    assert.equal(pub.allocations.length, 2);
+  });
+
+  it("enforces buyer confirmation when requireBuyerConfirmation is true", async () => {
     const { ctx: submitCtx } = createMockContext({
       mspId: "Org1MSP",
-      transient: { invoice_data: baseInvoice },
+      transient: {
+        invoice_data: { ...baseInvoice, requireBuyerConfirmation: true },
+      },
       state: publicMap,
       privateData: pdcMap,
     });
     const hash = await contract.SubmitInvoice(submitCtx);
 
-    const { ctx: wrongBankCtx } = createMockContext({
-      mspId: "Org3MSP",
-      state: publicMap,
-      privateData: pdcMap,
-    });
-    await assert.rejects(() => contract.FinanceInvoice(wrongBankCtx, hash), /not found/);
-
-    const { ctx: bankACtx, events } = createMockContext({
+    const { ctx: bankACtx } = createMockContext({
       mspId: "Org2MSP",
       state: publicMap,
       privateData: pdcMap,
     });
-    await contract.FinanceInvoice(bankACtx, hash);
-    assert.equal(events[0].name, "InvoiceFinanced");
+    await assert.rejects(
+      () => contract.FinanceInvoice(bankACtx, hash, "100"),
+      /BUYER_CONFIRMATION_REQUIRED/,
+    );
 
-    await contract.SettleInvoice(bankACtx, hash);
+    await contract.ConfirmBuyerAttestation(submitCtx, hash, "sha256:buyer-signed-ok");
+    await contract.FinanceInvoice(bankACtx, hash, "100");
     const pub = JSON.parse(publicMap.get(hash).toString("utf8"));
-    assert.equal(pub.status, "SETTLED");
-    assert.ok(pub.settledAt);
+    assert.equal(pub.status, "FINANCED");
+    assert.equal(pub.buyerConfirmed, true);
   });
 
-  it("allows rejected invoice to be resubmitted to another bank", async () => {
+  it("allows target bank to finance and settle, and rejected invoice to resubmit", async () => {
     const { ctx: submitCtx } = createMockContext({
       mspId: "Org1MSP",
       transient: { invoice_data: baseInvoice },
@@ -225,9 +321,19 @@ describe("FactoringContract", () => {
       state: publicMap,
       privateData: pdcMap,
     });
-    const newHash = await contract.SubmitInvoice(resubmitCtx);
-    assert.equal(newHash, hash);
-    assert.equal(pdcMap.get("collectionSupplierBankB").has(hash), true);
+    await contract.SubmitInvoice(resubmitCtx);
+
+    const { ctx: bankBCtx } = createMockContext({
+      mspId: "Org3MSP",
+      state: publicMap,
+      privateData: pdcMap,
+    });
+    await contract.FinanceInvoice(bankBCtx, hash);
+    await contract.SettleInvoice(bankBCtx, hash);
+
+    const pub = JSON.parse(publicMap.get(hash).toString("utf8"));
+    assert.equal(pub.status, "SETTLED");
+    assert.ok(pub.settledAt);
   });
 
   it("verifies private data hash and paginates public hashes", async () => {

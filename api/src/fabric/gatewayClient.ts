@@ -9,24 +9,30 @@ import {
   type Contract,
   type Gateway,
   type Identity,
+  type Network,
   type Signer,
 } from '@hyperledger/fabric-gateway';
 import { env, type OrgConnectionConfig } from '../config/env';
 import type {
+  BankMSP,
+  ChaincodeEventNotification,
   CollectionName,
   FabricTransactionResult,
   OrgMSP,
+  PrivateBankQuote,
   PrivateInvoiceDetails,
   PublicInvoiceRecord,
+  SubmitBankQuoteInput,
   SubmitInvoiceInput,
 } from '../types/invoice';
 import { FabricNetworkError, mapFabricError } from '../utils/errors';
 import { logger } from '../utils/logger';
-import type { IFabricClient } from './fabricProvider';
+import type { ChaincodeEventListener, IFabricClient } from './fabricProvider';
 
 interface OrgGatewayHandle {
   grpcClient: grpc.Client;
   gateway: Gateway;
+  network: Network;
   contract: Contract;
 }
 
@@ -36,6 +42,9 @@ export class GatewayFabricClient implements IFabricClient {
   public readonly mode = 'gateway' as const;
   private readonly handles = new Map<OrgMSP, OrgGatewayHandle>();
   private readonly pending = new Map<OrgMSP, Promise<OrgGatewayHandle>>();
+  private readonly listeners = new Set<ChaincodeEventListener>();
+  private eventStreamActive = false;
+  private eventStreamClose: (() => void) | null = null;
 
   public async submitInvoice(
     orgMSP: OrgMSP,
@@ -43,11 +52,16 @@ export class GatewayFabricClient implements IFabricClient {
   ): Promise<FabricTransactionResult<{ invoiceHash: string }>> {
     try {
       const { contract } = await this.getHandle(orgMSP);
+      const endorsingOrganizations =
+        input.mode === 'RFQ'
+          ? ['Org1MSP', 'Org2MSP', 'Org3MSP']
+          : [orgMSP, input.targetBankMSP ?? 'Org2MSP'];
+
       const committed = await contract.submitAsync('SubmitInvoice', {
         transientData: {
           invoice_data: Buffer.from(JSON.stringify(input), 'utf8'),
         },
-        endorsingOrganizations: [orgMSP, input.targetBankMSP],
+        endorsingOrganizations,
       });
 
       const status = await committed.getStatus();
@@ -69,14 +83,51 @@ export class GatewayFabricClient implements IFabricClient {
     }
   }
 
-  public async financeInvoice(
+  public async confirmBuyerAttestation(
     orgMSP: OrgMSP,
     invoiceHash: string,
-  ): Promise<FabricTransactionResult<{ invoiceHash: string; financedBy: OrgMSP }>> {
+    attestationHash: string,
+  ): Promise<FabricTransactionResult<{ invoiceHash: string; buyerAttestationHash: string }>> {
     try {
       const { contract } = await this.getHandle(orgMSP);
-      const committed = await contract.submitAsync('FinanceInvoice', {
-        arguments: [invoiceHash],
+      const committed = await contract.submitAsync('ConfirmBuyerAttestation', {
+        arguments: [invoiceHash, attestationHash],
+        endorsingOrganizations: ['Org1MSP', 'Org2MSP', 'Org3MSP'],
+      });
+
+      const status = await committed.getStatus();
+      if (!status.successful) {
+        throw new FabricNetworkError(
+          `Transaction ${status.transactionId} failed to commit with status code ${status.code}`,
+          'FABRIC_COMMIT_FAILED',
+        );
+      }
+
+      return {
+        data: { invoiceHash, buyerAttestationHash: attestationHash },
+        fabricTxId: committed.getTransactionId(),
+        orgMSP,
+      };
+    } catch (err) {
+      throw mapFabricError(err);
+    }
+  }
+
+  public async submitBankQuote(
+    orgMSP: OrgMSP,
+    invoiceHash: string,
+    quote: SubmitBankQuoteInput,
+  ): Promise<FabricTransactionResult<{ invoiceHash: string; bankMSP: OrgMSP }>> {
+    try {
+      const { contract } = await this.getHandle(orgMSP);
+      const committed = await contract.submitAsync('SubmitBankQuote', {
+        arguments: [
+          invoiceHash,
+          String(quote.discountRate),
+          String(quote.advanceRate),
+          String(quote.sharePercent),
+          quote.notes ?? '',
+        ],
         endorsingOrganizations: ['Org1MSP', orgMSP],
       });
 
@@ -89,7 +140,92 @@ export class GatewayFabricClient implements IFabricClient {
       }
 
       return {
-        data: { invoiceHash, financedBy: orgMSP },
+        data: { invoiceHash, bankMSP: orgMSP },
+        fabricTxId: committed.getTransactionId(),
+        orgMSP,
+      };
+    } catch (err) {
+      throw mapFabricError(err);
+    }
+  }
+
+  public async getBankQuote(
+    orgMSP: OrgMSP,
+    collection: CollectionName,
+    invoiceHash: string,
+  ): Promise<FabricTransactionResult<PrivateBankQuote>> {
+    try {
+      const { contract } = await this.getHandle(orgMSP);
+      const resultBytes = await contract.evaluateTransaction(
+        'GetBankQuote',
+        collection,
+        invoiceHash,
+      );
+      const parsed = JSON.parse(utf8Decoder.decode(resultBytes)) as PrivateBankQuote;
+      return {
+        data: parsed,
+        fabricTxId: 'evaluate:readonly',
+        orgMSP,
+      };
+    } catch (err) {
+      throw mapFabricError(err);
+    }
+  }
+
+  public async acceptBankQuote(
+    orgMSP: OrgMSP,
+    invoiceHash: string,
+    bankMSP: BankMSP,
+  ): Promise<FabricTransactionResult<{ invoiceHash: string; winningBankMSP: BankMSP }>> {
+    try {
+      const { contract } = await this.getHandle(orgMSP);
+      const committed = await contract.submitAsync('AcceptBankQuote', {
+        arguments: [invoiceHash, bankMSP],
+        endorsingOrganizations: ['Org1MSP', bankMSP],
+      });
+
+      const status = await committed.getStatus();
+      if (!status.successful) {
+        throw new FabricNetworkError(
+          `Transaction ${status.transactionId} failed to commit with status code ${status.code}`,
+          'FABRIC_COMMIT_FAILED',
+        );
+      }
+
+      return {
+        data: { invoiceHash, winningBankMSP: bankMSP },
+        fabricTxId: committed.getTransactionId(),
+        orgMSP,
+      };
+    } catch (err) {
+      throw mapFabricError(err);
+    }
+  }
+
+  public async financeInvoice(
+    orgMSP: OrgMSP,
+    invoiceHash: string,
+    sharePercent = 100,
+  ): Promise<
+    FabricTransactionResult<{ invoiceHash: string; financedBy: OrgMSP; sharePercent: number }>
+  > {
+    try {
+      const { contract } = await this.getHandle(orgMSP);
+      const committed = await contract.submitAsync('FinanceInvoice', {
+        arguments: [invoiceHash, String(sharePercent)],
+        endorsingOrganizations: ['Org1MSP', orgMSP],
+      });
+
+      const status = await committed.getStatus();
+      if (!status.successful) {
+        throw new FabricNetworkError(
+          `Transaction ${status.transactionId} failed to commit with status code ${status.code}`,
+          'FABRIC_COMMIT_FAILED',
+        );
+      }
+
+      return {
+        data: { invoiceHash, financedBy: orgMSP, sharePercent },
         fabricTxId: committed.getTransactionId(),
         orgMSP,
       };
@@ -197,7 +333,57 @@ export class GatewayFabricClient implements IFabricClient {
     }
   }
 
+  public subscribeToEvents(listener: ChaincodeEventListener): () => void {
+    this.listeners.add(listener);
+    if (!this.eventStreamActive) {
+      this.eventStreamActive = true;
+      void this.runEventLoop();
+    }
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private async runEventLoop(): Promise<void> {
+    while (this.eventStreamActive) {
+      try {
+        const { network } = await this.getHandle('Org1MSP');
+        const events = await network.getChaincodeEvents(env.chaincodeName);
+        this.eventStreamClose = () => events.close();
+
+        for await (const evt of events) {
+          if (!this.eventStreamActive) break;
+          let payload: Record<string, unknown> = {};
+          try {
+            payload = JSON.parse(utf8Decoder.decode(evt.payload)) as Record<string, unknown>;
+          } catch {
+            payload = { raw: utf8Decoder.decode(evt.payload) };
+          }
+          const notification: ChaincodeEventNotification = {
+            eventName: evt.eventName,
+            transactionId: evt.transactionId,
+            blockNumber: evt.blockNumber.toString(),
+            timestamp: new Date().toISOString(),
+            payload,
+          };
+          for (const listener of this.listeners) {
+            listener(notification);
+          }
+        }
+      } catch (err) {
+        if (!this.eventStreamActive) break;
+        logger.warn('Chaincode event stream disconnected, retrying in 3s', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+  }
+
   public async close(): Promise<void> {
+    this.eventStreamActive = false;
+    this.eventStreamClose?.();
+    this.eventStreamClose = null;
     for (const [orgMSP, handle] of this.handles.entries()) {
       handle.gateway.close();
       handle.grpcClient.close();
@@ -256,7 +442,7 @@ export class GatewayFabricClient implements IFabricClient {
       chaincode: env.chaincodeName,
     });
 
-    return { grpcClient, gateway, contract };
+    return { grpcClient, gateway, network, contract };
   }
 
   private async loadIdentity(orgConfig: OrgConnectionConfig): Promise<Identity> {
